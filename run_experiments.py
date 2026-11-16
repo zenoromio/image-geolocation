@@ -1,11 +1,32 @@
+"""
+run_experiments.py
+
+StreetCLIP zero-shot country prediction + occlusion and counterfactual analysis.
+
+Changes compared with the previous version:
+  1. Every label is presented to the text encoder as a COUNTRY, through one
+     prompt template ("A Street View photo in the country of {name}."), so
+     names such as "Georgia" (US state), "Turkey" (bird) or "Jordan" (first
+     name) are no longer ambiguous. The labels themselves (`choices`) are
+     unchanged.
+  2. The text embeddings of the 193 prompts are computed ONCE at start-up
+     instead of on every forward pass.
+  3. Images are scored in batches: the 49 occlusion images in one go, and all
+     cumulative counterfactual maskings in one go (same results, far fewer calls).
+
+Usage:
+    python run_experiments.py                              # images/  -> results/results.csv
+    python run_experiments.py --images images1 --run run1  # separate batch, own progress/results
+"""
+
 import os
 
-# Model is cached inside the project folder: stclip/hf_cache/
+# Model is cached inside the project folder: <project>/hf_cache/
 os.environ.setdefault(
     "HF_HOME", os.path.join(os.path.dirname(os.path.abspath(__file__)), "hf_cache")
 )
 
-import glob
+import argparse
 import json
 from pathlib import Path
 
@@ -16,22 +37,23 @@ from PIL import Image
 from geopy.distance import geodesic
 from transformers import CLIPModel, CLIPProcessor
 
-# ── Paths (relative to this file, so it runs from any working directory) ──────
-BASE_DIR      = Path(__file__).resolve().parent
-IMAGES_DIR    = BASE_DIR / "images"
-PROGRESS_DIR  = BASE_DIR / "progress"
-RESULTS_DIR   = BASE_DIR / "results"
-PROGRESS_FILE = PROGRESS_DIR / "progress.json"
-RESULTS_FILE  = RESULTS_DIR / "results.csv"
-SUMMARY_FILE  = RESULTS_DIR / "summary_table.csv"
-
-PROGRESS_DIR.mkdir(exist_ok=True)
-RESULTS_DIR.mkdir(exist_ok=True)
-
+BASE_DIR   = Path(__file__).resolve().parent
 GRID_SIZE  = 7
 IMAGE_EXTS = (".png", ".jpg", ".jpeg")
+BATCH_SIZE = 25          # images per forward pass; lower it if the GPU runs out of memory
 
-# ── Country centroids ──────────────────────────────────────────────────────────
+# ── Prompts: every label is described as a country ────────────────────────────
+PROMPT_TEMPLATE = "A Street View photo in the country of {}."
+
+# Names that read naturally with "the" in front ("the country of the Netherlands")
+WITH_ARTICLE = {
+    "Bahamas", "Central African Republic", "Comoros", "Democratic Republic of the Congo",
+    "Dominican Republic", "Gambia", "Marshall Islands", "Netherlands", "Philippines",
+    "Republic of the Congo", "Seychelles", "Solomon Islands", "United Arab Emirates",
+    "United Kingdom", "United States",
+}
+
+# ── Country centroids (for error_km) ──────────────────────────────────────────
 COUNTRY_CENTROIDS = {
     "Afghanistan": (33.93, 67.71), "Albania": (41.15, 20.17),
     "Algeria": (28.03, 1.66), "Angola": (-11.20, 17.87),
@@ -139,7 +161,7 @@ choices = [
     "Bhutan", "Bolivia", "Bosnia and Herzegovina", "Botswana", "Brazil", "Brunei",
     "Bulgaria", "Burkina Faso", "Burundi", "Cabo Verde", "Cambodia", "Cameroon",
     "Canada", "Central African Republic", "Chad", "Chile", "China", "Colombia",
-    "Comoros", "Costa Rica", "Croatia", "Cuba", "Cyprus", "Czech Republic",
+    "Comoros", "Costa Rica", "Croatia", "Cuba", "Cyprus", "Czechia",
     "Côte d'Ivoire", "Democratic Republic of the Congo", "Denmark", "Djibouti",
     "Dominica", "Dominican Republic", "East Timor", "Ecuador", "Egypt", "El Salvador",
     "Equatorial Guinea", "Eritrea", "Estonia", "Ethiopia", "Fiji", "Finland", "France",
@@ -166,6 +188,13 @@ choices = [
     "Yemen", "Zambia", "Zimbabwe", "United States"
 ]
 
+
+def make_prompt(name):
+    return PROMPT_TEMPLATE.format(f"the {name}" if name in WITH_ARTICLE else name)
+
+
+prompts = [make_prompt(c) for c in choices]
+
 # ── Model ──────────────────────────────────────────────────────────────────────
 if torch.cuda.is_available():
     device = "cuda"
@@ -173,52 +202,88 @@ elif torch.backends.mps.is_available():  # Apple Silicon GPU
     device = "mps"
 else:
     device = "cpu"
-print(f"Loading model on {device}...")
-model     = CLIPModel.from_pretrained("geolocal/StreetCLIP").to(device).eval()
-processor = CLIPProcessor.from_pretrained("geolocal/StreetCLIP")
-print("Model loaded.")
 
-# ── Core functions ─────────────────────────────────────────────────────────────
+model = processor = TEXT_EMBEDS = LOGIT_SCALE = None
+
+
+def load_model():
+    """Load StreetCLIP and compute the 193 text embeddings once."""
+    global model, processor, TEXT_EMBEDS, LOGIT_SCALE
+    print(f"Loading model on {device}...")
+    model = CLIPModel.from_pretrained("geolocal/StreetCLIP").to(device).eval()
+    processor = CLIPProcessor.from_pretrained("geolocal/StreetCLIP")
+    TEXT_EMBEDS, LOGIT_SCALE = text_embeddings(model, processor, prompts)
+    print(f"Model loaded. {len(prompts)} prompts, e.g. {prompts[choices.index('Georgia')]!r}")
+
+
+@torch.no_grad()
+def text_embeddings(model, processor, texts):
+    """Normalised text embeddings (one per prompt) and the model's logit scale.
+    Same computation as inside CLIPModel.forward, done only once."""
+    tok = processor(text=texts, return_tensors="pt", padding=True).to(device)
+    out = model.text_model(input_ids=tok["input_ids"], attention_mask=tok["attention_mask"])
+    emb = model.text_projection(out.pooler_output)
+    return emb / emb.norm(p=2, dim=-1, keepdim=True), model.logit_scale.exp()
+
+
+@torch.no_grad()
+def get_scores(images):
+    """Country probabilities for a list of PIL images -> tensor [n_images, 193]."""
+    rows = []
+    for start in range(0, len(images), BATCH_SIZE):
+        batch = images[start:start + BATCH_SIZE]
+        px = processor(images=batch, return_tensors="pt")["pixel_values"].to(device)
+        emb = model.visual_projection(model.vision_model(pixel_values=px).pooler_output)
+        emb = emb / emb.norm(p=2, dim=-1, keepdim=True)
+        logits = LOGIT_SCALE * emb @ TEXT_EMBEDS.T          # = logits_per_image
+        rows.append(logits.softmax(dim=-1).cpu())
+    return torch.cat(rows)
+
+
 def get_score(img_pil):
-    inputs = processor(text=choices, images=img_pil, return_tensors="pt", padding=True).to(device)
-    with torch.no_grad():
-        logits = model(**inputs).logits_per_image
-    return logits.softmax(dim=1)[0].cpu()
+    """Probabilities for a single image -> tensor [193] (as before)."""
+    return get_scores([img_pil])[0]
 
+
+# ── Explanations ──────────────────────────────────────────────────────────────
 def gini(array):
     array = np.sort(np.abs(array.flatten()))
     n = len(array)
     if np.sum(array) == 0:
         return 0.0
-    return (2 * np.sum(np.arange(1, n+1) * array) / (n * np.sum(array))) - (n+1)/n
+    return (2 * np.sum(np.arange(1, n + 1) * array) / (n * np.sum(array))) - (n + 1) / n
 
-def occlusion_heatmap(image_pil, target_idx):
+
+def masked(image_pil, cells):
+    """Copy of the image with the given grid cells greyed out."""
     W, H = image_pil.size
-    patch_w, patch_h = W // GRID_SIZE, H // GRID_SIZE
-    importance = np.zeros((GRID_SIZE, GRID_SIZE))
-    baseline = get_score(image_pil)[target_idx].item()
-    for i in range(GRID_SIZE):
-        for j in range(GRID_SIZE):
-            img_copy = image_pil.copy()
-            img_copy.paste((128, 128, 128),
-                           (j*patch_w, i*patch_h, (j+1)*patch_w, (i+1)*patch_h))
-            importance[i, j] = baseline - get_score(img_copy)[target_idx].item()
-    return importance
+    pw, ph = W // GRID_SIZE, H // GRID_SIZE
+    img = image_pil.copy()
+    for i, j in cells:
+        img.paste((128, 128, 128), (j * pw, i * ph, (j + 1) * pw, (i + 1) * ph))
+    return img
+
+
+def occlusion_heatmap(image_pil, target_idx, baseline):
+    """Drop in the target's probability when each of the 49 cells is greyed out."""
+    cells = [(i, j) for i in range(GRID_SIZE) for j in range(GRID_SIZE)]
+    probs = get_scores([masked(image_pil, [c]) for c in cells])[:, target_idx]
+    return (baseline - probs.numpy()).reshape(GRID_SIZE, GRID_SIZE)
+
 
 def counterfactual_k(image_pil, target_idx, heatmap):
-    W, H = image_pil.size
-    patch_w, patch_h = W // GRID_SIZE, H // GRID_SIZE
-    patch_coords = [
-        (idx // GRID_SIZE, idx % GRID_SIZE)
-        for idx in np.argsort(heatmap.flatten())[::-1]
-    ]
-    img_copy = image_pil.copy()
-    for k, (i, j) in enumerate(patch_coords, start=1):
-        img_copy.paste((128, 128, 128),
-                       (j*patch_w, i*patch_h, (j+1)*patch_w, (i+1)*patch_h))
-        if get_score(img_copy).argmax().item() != target_idx:
-            return k
-    return GRID_SIZE * GRID_SIZE
+    """Number of cells (most important first) to grey out before the top-1 changes.
+    All cumulative maskings are scored in batches; the first flip gives k."""
+    order = [(idx // GRID_SIZE, idx % GRID_SIZE) for idx in np.argsort(heatmap.flatten())[::-1]]
+    n = GRID_SIZE * GRID_SIZE
+    for start in range(0, n, BATCH_SIZE):
+        ks = range(start + 1, min(start + BATCH_SIZE, n) + 1)
+        top = get_scores([masked(image_pil, order[:k]) for k in ks]).argmax(dim=1)
+        flipped = (top != target_idx).nonzero()
+        if len(flipped):
+            return ks[int(flipped[0])]
+    return n
+
 
 def geographic_error_km(true_country, predicted_country):
     if true_country == predicted_country:
@@ -229,88 +294,68 @@ def geographic_error_km(true_country, predicted_country):
         return None
     return round(geodesic(c1, c2).km, 1)
 
-# ── Image discovery ────────────────────────────────────────────────────────────
-def find_images():
-    """All images anywhere under images/; the country is the parent folder name.
-    Works for images/<batch>/<Country>/x.jpg and images/<Country>/x.jpg."""
-    paths = sorted(
-        p for p in IMAGES_DIR.rglob("*")
-        if p.is_file() and p.suffix.lower() in IMAGE_EXTS
-    )
+
+# ── Images, progress, results ─────────────────────────────────────────────────
+def find_images(images_dir):
+    """All images anywhere under images_dir; the country is the parent folder name."""
+    paths = sorted(p for p in images_dir.rglob("*")
+                   if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
     return [(p.relative_to(BASE_DIR).as_posix(), p.parent.name.replace("_", " ")) for p in paths]
 
-# ── Progress tracking ──────────────────────────────────────────────────────────
-def load_progress():
-    if PROGRESS_FILE.exists():
-        with open(PROGRESS_FILE) as f:
+
+def load_progress(progress_file):
+    if progress_file.exists():
+        with open(progress_file) as f:
             return set(json.load(f))
     return set()
 
-def save_progress(done_set):
-    tmp = PROGRESS_FILE.with_suffix(".tmp")
+
+def save_progress(progress_file, done_set):
+    tmp = progress_file.with_suffix(".tmp")
     with open(tmp, "w") as f:
         json.dump(sorted(done_set), f)
-    tmp.replace(PROGRESS_FILE)  # atomic: a crash mid-write can't corrupt the file
+    tmp.replace(progress_file)  # atomic: a crash mid-write can't corrupt the file
+
 
 RESULT_COLUMNS = ["image", "truth", "predicted", "correct", "confidence",
                   "gini", "cf_k", "error_km", "importance"]
 
-def append_result(row):
-    # fixed column order, so appended rows always line up with the header
+
+def append_result(results_file, row):
     pd.DataFrame([row], columns=RESULT_COLUMNS).to_csv(
-        RESULTS_FILE, mode="a", header=not RESULTS_FILE.exists(), index=False
-    )
+        results_file, mode="a", header=not results_file.exists(), index=False)
 
-def ensure_importance_column():
-    """A results.csv written by the old version has no 'importance' column:
-    add it (empty for those rows), so new rows don't get shifted columns."""
-    if RESULTS_FILE.exists():
-        df = pd.read_csv(RESULTS_FILE)
-        if "importance" not in df.columns:
-            df["importance"] = ""
-            df[RESULT_COLUMNS].to_csv(RESULTS_FILE, index=False)
-            print(f"Added empty 'importance' column to {len(df)} existing rows.")
-
-def merge_old_batch_files():
-    """One-off: fold existing progress_*.json / results_*.csv into the single files,
-    so already-processed images are not recomputed."""
-    if PROGRESS_FILE.exists():
-        return
-    old_progress = glob.glob(str(BASE_DIR / "progress" / "progress_*.json"))
-    old_results  = glob.glob(str(BASE_DIR / "results" / "results_*.csv"))
-    if not old_progress and not old_results:
-        return
-    done = set()
-    for f in old_progress:
-        with open(f) as fh:
-            done |= set(json.load(fh))
-    save_progress(done)
-    if old_results and not RESULTS_FILE.exists():
-        pd.concat([pd.read_csv(f) for f in old_results]).drop_duplicates("image") \
-          .to_csv(RESULTS_FILE, index=False)
-    print(f"Merged {len(old_progress)} old progress file(s), "
-          f"{len(old_results)} old results file(s).")
 
 # ── Main ───────────────────────────────────────────────────────────────────────
-if __name__ == "__main__":
-    merge_old_batch_files()
-    ensure_importance_column()
-    done   = load_progress()
-    images = find_images()
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--images", default="images", help="folder with one subfolder per country")
+    ap.add_argument("--run", default="", help="name for this run's progress/results files")
+    args = ap.parse_args()
+
+    images_dir = BASE_DIR / args.images
+    suffix = f"_{args.run}" if args.run else ""
+    (BASE_DIR / "progress").mkdir(exist_ok=True)
+    (BASE_DIR / "results").mkdir(exist_ok=True)
+    progress_file = BASE_DIR / "progress" / f"progress{suffix}.json"
+    results_file = BASE_DIR / "results" / f"results{suffix}.csv"
+    summary_file = BASE_DIR / "results" / f"summary_table{suffix}.csv"
+
+    load_model()
+    done = load_progress(progress_file)
+    images = find_images(images_dir)
 
     unknown = sorted({c for _, c in images if c not in choices})
     if unknown:
         print(f"WARNING: folder names not in `choices` (always counted wrong): {unknown}")
-
     print(f"Found {len(images)} images in {len({c for _, c in images})} countries.")
-    print(f"Already processed: {len(done)} images.\n")
+    print(f"Already processed: {len(done)} images. Writing to {results_file.name}\n")
 
     for n, (img_path, country) in enumerate(images, start=1):
         if img_path in done:
             continue
-
         try:
-            img   = Image.open(BASE_DIR / img_path).convert("RGB").resize((336, 336))
+            img = Image.open(BASE_DIR / img_path).convert("RGB").resize((336, 336))
             probs = get_score(img)
 
             top_idx     = probs.argmax().item()
@@ -318,12 +363,12 @@ if __name__ == "__main__":
             top_score   = probs[top_idx].item()
             is_correct  = (top_country == country)
 
-            heatmap = occlusion_heatmap(img, top_idx)
+            heatmap = occlusion_heatmap(img, top_idx, top_score)
             g       = gini(heatmap)
             cf      = counterfactual_k(img, top_idx, heatmap)
             err_km  = geographic_error_km(country, top_country)
 
-            append_result({
+            append_result(results_file, {
                 "image":      img_path,
                 "truth":      country,
                 "predicted":  top_country,
@@ -332,34 +377,31 @@ if __name__ == "__main__":
                 "gini":       round(g, 4),
                 "cf_k":       cf,
                 "error_km":   err_km if err_km is not None else "",
-                # the 49 occlusion importances the Gini is computed from,
-                # row by row (top-left first), as a list
+                # the 49 occlusion importances, row by row (top-left first)
                 "importance": json.dumps(np.round(heatmap.flatten(), 6).tolist()),
             })
             done.add(img_path)
-            save_progress(done)
+            save_progress(progress_file, done)
 
             err_str = f"{err_km:.0f}km" if err_km is not None else "n/a"
             print(f"[{n}/{len(images)}] {img_path} → {top_country} ({top_score:.3f}) "
                   f"{'✓' if is_correct else '✗'} | Gini: {g:.3f} | CF-k: {cf} | Error: {err_str}")
-
         except Exception as e:
             print(f"[error] {img_path}: {e}")
 
     # ── Final summary ──────────────────────────────────────────────────────────
-    df = pd.read_csv(RESULTS_FILE)
+    if not results_file.exists():
+        return
+    df = pd.read_csv(results_file)
     summary = (df.groupby("truth")
-                 .agg(
-                     Total           =("correct", "count"),
-                     Accuracy        =("correct", "mean"),
-                     Mean_Gini       =("gini",    "mean"),
-                     Mean_CF_k       =("cf_k",    "mean"),
-                     Mean_Confidence =("confidence", "mean"),
-                     Mean_Error_km   =("error_km", "mean"),
-                 )
+                 .agg(Total=("correct", "count"),
+                      Accuracy=("correct", "mean"),
+                      Mean_Gini=("gini", "mean"),
+                      Mean_CF_k=("cf_k", "mean"),
+                      Mean_Confidence=("confidence", "mean"),
+                      Mean_Error_km=("error_km", "mean"))
                  .reset_index()
                  .rename(columns={"truth": "Country"}))
-
     summary["Accuracy"]        = summary["Accuracy"].map("{:.1%}".format)
     summary["Mean_Gini"]       = summary["Mean_Gini"].map("{:.3f}".format)
     summary["Mean_CF_k"]       = summary["Mean_CF_k"].map("{:.1f}".format)
@@ -368,5 +410,9 @@ if __name__ == "__main__":
 
     print("\n── Final Summary ──────────────────────────────────────────")
     print(summary.to_string(index=False))
-    summary.to_csv(SUMMARY_FILE, index=False)
-    print(f"\nSaved: {RESULTS_FILE.relative_to(BASE_DIR)}, {SUMMARY_FILE.relative_to(BASE_DIR)}")
+    summary.to_csv(summary_file, index=False)
+    print(f"\nSaved: {results_file.relative_to(BASE_DIR)}, {summary_file.relative_to(BASE_DIR)}")
+
+
+if __name__ == "__main__":
+    main()

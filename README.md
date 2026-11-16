@@ -27,7 +27,6 @@ stclip/
 ├── run_experiments.py         ← main experiment (whole dataset)
 ├── occlusion.py               ← single-image occlusion heatmap
 ├── counterfactual.py          ← single-image counterfactual analysis
-├── neighbour_rank.py          ← geographic error as neighbour rank
 ├── create_dataset.py          ← how the dataset was sampled
 ├── download_streetview.py     ← downloads the exact dataset
 ├── dataset_coordinates.csv    ← locations and headings of all images
@@ -107,35 +106,8 @@ python counterfactual.py
 
 Greys out patches one at a time, most important first (ranked by the occlusion heatmap), until the predicted country changes. It reports **k**, the number of patches that had to be removed. A small k means the prediction depends on a few regions; k = 49 means the prediction never changed.
 
-## 6. Neighbour rank
 
-`neighbour_rank.py` measures how far a wrong prediction is from the true country, as a **rank** instead of a distance in km: the neighbour rank of the predicted country is **1 + the number of countries closer to the true country than the predicted one is**.
-
-- **0**: correct prediction
-- **1**: a neighbour (shared land border, or less than 5 km away, e.g. Malaysia → Singapore)
-- **higher**: more countries lie closer than the predicted one
-
-How it works:
-
-- Country borders come from [Natural Earth](https://www.naturalearthdata.com/) (1:10m Admin 0 – Countries).
-- Parts of a country more than 1,000 km from its mainland are ignored (e.g. French Guiana for France), while nearby islands are kept (e.g. Sicily for Italy).
-- Distances are the shortest **border-to-border** distances, measured on the globe (no map projection), so routes across oceans and the date line are correct.
-
-Use it from Python:
-
-```python
-from neighbour_rank import neighbour_rank, border_km, closest_points, countries_closer
-
-neighbour_rank("Colombia", "Honduras")                 # 7
-neighbour_rank("Colombia", "Honduras", verbose=True)   # also prints the countries in between
-border_km("Italy", "Tunisia")                          # distance in km
-closest_points("Italy", "Tunisia")                     # the two border points used (lat, lon)
-countries_closer("Japan", "Taiwan")                    # countries closer than the prediction
-```
-
-Loading the borders takes about a minute; each country's distances are computed once and then cached. Requires `geopandas`, `scipy` and `pyproj`.
-
-## 7. Output
+## 6. Output
 
 | File | Content |
 | --- | --- |
