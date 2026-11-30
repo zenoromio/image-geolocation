@@ -23,6 +23,7 @@ Usage:
 
 import argparse
 import csv
+import os
 import time
 from math import atan2, cos, radians, sin, sqrt
 from pathlib import Path
@@ -30,7 +31,7 @@ from pathlib import Path
 import requests
 from tqdm import tqdm
 
-API_KEY = "STREETVIEW_API_KEY"
+API_KEY = os.environ.get("STREETVIEW_API_KEY")
 METADATA_URL = "https://maps.googleapis.com/maps/api/streetview/metadata"
 IMAGE_URL = "https://maps.googleapis.com/maps/api/streetview"
 REQUEST_DELAY = 0.05  # seconds between requests (stay under rate limits)

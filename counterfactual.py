@@ -3,6 +3,12 @@ from PIL import Image
 import torch
 import numpy as np
 import matplotlib.pyplot as plt
+import os
+
+
+os.environ.setdefault(
+    "HF_HOME", os.path.join(os.path.dirname(os.path.abspath(__file__)), "hf_cache")
+)
 
 # load model
 model = CLIPModel.from_pretrained("geolocal/StreetCLIP", attn_implementation="eager")

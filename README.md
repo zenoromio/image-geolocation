@@ -70,6 +70,16 @@ mv streetview_dataset_fixed/images images
 
 `create_dataset.py` shows how the locations were chosen: for each country, random points are sampled uniformly inside the country borders (Natural Earth polygons), points without nearby Street View coverage are rejected, and each image gets a random camera heading. You do not need to run it to reproduce our results; it is included to document the sampling procedure. Running it again produces a *different* random dataset.
 
+### Quick start with demo images
+
+To try the pipeline without an API key or downloading the full dataset, the repository includes a small set of demo images from three countries in `demo_images/` (<Country A>, <Country B>, <Country C>). Run the experiments on them with:
+
+```bash
+python run_experiments.py --images demo_images --run demo
+```
+
+This runs in a few minutes and writes its outputs under the run name `demo`, so it does not overwrite results from the full dataset.
+
 ## 4. Run
 
 ```bash

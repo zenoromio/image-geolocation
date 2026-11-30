@@ -3,17 +3,6 @@ run_experiments.py
 
 StreetCLIP zero-shot country prediction + occlusion and counterfactual analysis.
 
-Changes compared with the previous version:
-  1. Every label is presented to the text encoder as a COUNTRY, through one
-     prompt template ("A Street View photo in the country of {name}."), so
-     names such as "Georgia" (US state), "Turkey" (bird) or "Jordan" (first
-     name) are no longer ambiguous. The labels themselves (`choices`) are
-     unchanged.
-  2. The text embeddings of the 193 prompts are computed ONCE at start-up
-     instead of on every forward pass.
-  3. Images are scored in batches: the 49 occlusion images in one go, and all
-     cumulative counterfactual maskings in one go (same results, far fewer calls).
-
 Usage:
     python run_experiments.py                              # images/  -> results/results.csv
     python run_experiments.py --images images1 --run run1  # separate batch, own progress/results
@@ -43,7 +32,7 @@ IMAGE_EXTS = (".png", ".jpg", ".jpeg")
 BATCH_SIZE = 25          # images per forward pass; lower it if the GPU runs out of memory
 
 # ── Prompts: every label is described as a country ────────────────────────────
-PROMPT_TEMPLATE = "A Street View photo in the country of {}."
+PROMPT_TEMPLATE = "a street in {}."
 
 # Names that read naturally with "the" in front ("the country of the Netherlands")
 WITH_ARTICLE = {
