@@ -5,7 +5,6 @@ Runs [StreetCLIP](https://huggingface.co/geolocal/StreetCLIP) zero-shot country 
 - **prediction & confidence**: top country out of 193 candidates
 - **Gini**: how concentrated the occlusion heatmap is (7×7 grid); high = the decision relies on a few regions
 - **CF-k**: how many of the most important patches must be greyed out before the prediction changes
-- **error_km**: distance between the centroids of the true and predicted country (0 if correct)
 
 ## 1. Setup
 
@@ -37,6 +36,7 @@ stclip/
 │   │   └── ...
 │   ├── South_Africa/
 │   └── ...
+├── demo_images/               ← small demo set (3 countries, same layout as images/)
 ├── progress/                  ← created automatically
 ├── results/                   ← created automatically
 └── hf_cache/                  ← model weights, downloaded automatically
@@ -54,7 +54,11 @@ stclip/
 python download_streetview.py dataset_coordinates.csv --out streetview_dataset_fixed --size 336x336
 ```
 
-This requires a Google Maps Platform API key with the **Street View Static API** enabled.
+This requires a Google Maps Platform API key with the **Street View Static API** enabled. Set it as an environment variable before running the script:
+
+```bash
+export STREETVIEW_API_KEY="your-key-here"
+```
 
 The script is safe to interrupt: rerun the same command and it continues where it stopped thanks to a checkpoint system.
 
@@ -78,14 +82,19 @@ To try the pipeline without an API key or downloading the full dataset, the repo
 python run_experiments.py --images demo_images --run demo
 ```
 
-This runs in a few minutes and writes its outputs under the run name `demo`, so it does not overwrite results from the full dataset.
+This runs in a few minutes and writes its outputs to `results/results_demo.csv` and `progress/progress_demo.json`, so it does not overwrite results from the full dataset.
 
 ## 4. Run
 
 ```bash
 conda activate stclip
-python run_experiments.py
+python run_experiments.py --images images --run run1
 ```
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `--images` | `images` | folder with one subfolder per country |
+| `--run` | *(empty)* | name of the run; used as suffix for its progress/results files, so several runs can coexist |
 
 On the first run the model is downloaded into `hf_cache/` inside the project folder; later runs reuse it.
 
@@ -121,12 +130,14 @@ Greys out patches one at a time, most important first (ranked by the occlusion h
 
 | File | Content |
 | --- | --- |
-| `results/results.csv` | One row per image: `image`, `truth`, `predicted`, `correct`, `confidence`, `gini`, `cf_k`, `error_km`, `importance` (the 49 occlusion values, row by row) |
-| `results/summary_table.csv` | Per-country totals: accuracy, mean Gini, mean CF-k, mean confidence, mean error |
-| `progress/progress.json` | List of images already processed |
+| `results/results_<run>.csv` | One row per image: `image`, `truth`, `predicted`, `correct`, `confidence`, `gini`, `cf_k`, `importance` (the 49 occlusion values, row by row) |
+| `results/summary_table_<run>.csv` | Per-country totals: accuracy, mean Gini, mean CF-k, mean confidence |
+| `progress/progress_<run>.json` | List of images already processed |
+
+Without `--run`, the files are named without suffix (`results.csv`, `summary_table.csv`, `progress.json`).
 
 ### Resuming
 
-Results are written after every image. If the run is interrupted, just run `python run_experiments.py` again: images listed in `progress/progress.json` are skipped.
+Results are written after every image. If the run is interrupted, rerun the same command (same `--images` and `--run`): images listed in `progress/progress_<run>.json` are skipped.
 
-To start from scratch, delete `progress/progress.json` and `results/results.csv`.
+To start a run from scratch, delete `progress/progress_<run>.json` and `results/results_<run>.csv`.
